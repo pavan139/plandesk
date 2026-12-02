@@ -117,6 +117,18 @@ def test_version_of_one_family_is_not_read_as_another():
     assert "csf-2.0" in s.keys and "csf-1.1" not in s.keys
 
 
+def test_subcategory_numbers_are_not_versions():
+    assert scope_for("Under the AI RMF's MEASURE 1.1 subcategory, which risks come first?").out_of_coverage == []
+    assert scope_for("Which AI RMF function holds GV-1.2-001?").out_of_coverage == []
+    assert scope_for("In CSF 2.0, what does PR.AA-05 cover?").keys[0] == "csf-2.0"
+
+
+def test_identifiers_are_kept_whole_for_keyword_search(retriever):
+    assert "ms-2.3-004" in __import__("plandesk.retrieve", fromlist=["tokenize"]).tokenize("action MS-2.3-004")
+    r = retriever.search("In AI 600-1, which subcategory holds suggested action MS-2.3-004?")
+    assert any("MS-2.3-004" in c.text for c in r.chunks)
+
+
 def test_no_family_means_no_filter():
     assert scope_for("What is the capital of France?").keys is None
 
@@ -182,6 +194,21 @@ def test_footnote_markers_do_not_break_quotes_or_numbers():
     assert cites[0].verified
     assert unsupported_numbers("EO 13636 (February 2013).", [chunk.text]) == []
     assert unsupported_numbers("EO 1363 (February 2013).", [chunk.text]) == ["1363"]
+
+
+def test_prose_number_words_are_not_claims_but_unit_words_are():
+    evidence = ["Memorized secrets SHALL be at least 8 characters in length if chosen by the subscriber."]
+    prose = "These two cases differ; one excerpt covers one-time codes. The minimum is 8 characters."
+    assert unsupported_numbers(prose, evidence) == []
+    assert unsupported_numbers("The minimum is fifteen characters.", evidence) == ["15"]
+
+
+def test_numbers_from_the_question_are_allowed():
+    chunk = Chunk("t", "csf-1.1", 16, "Tier definitions: Risk Management Process; Integrated Risk Management Program; External Participation.")
+    data = {"answer": "The 3 components are Risk Management Process, Integrated Risk Management Program and External Participation.",
+            "abstain": False, "citations": [{"id": "t", "quote": "Risk Management Process; Integrated Risk Management Program"}]}
+    assert check(data, {"t": chunk}, "Which 3 components define each Tier?")[1] == []
+    assert check(data, {"t": chunk}, "Which components define each Tier?")[1] != []
 
 
 def test_check_blocks_wrong_number_even_with_a_verified_quote():

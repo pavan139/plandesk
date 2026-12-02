@@ -135,7 +135,14 @@ def families_in(question: str) -> list[str]:
 _REV = re.compile(
     r"\b(?:rev(?:ision)?\.?\s*|r)([1-9])\b|800-63[ab]?-([1-9])\b|800-63-([1-9])\b", re.I
 )
-_SECTION_REF = re.compile(r"\b(?:sec(?:tion)?s?\.?|§)\s*\d+(?:\.\d+)*|\b\d+\.\d+\.\d+(?:\.\d+)*", re.I)
+_SECTION_REF = re.compile(
+    r"\b(?:sec(?:tion)?s?\.?|§|appendix|table|fig(?:ure)?\.?)\s*[A-Z]?\d+(?:\.\d+)*"
+    r"|\b\d+\.\d+\.\d+(?:\.\d+)*"
+    # AI RMF / AI 600-1 subcategories and actions (MEASURE 1.1, GV-1.2-001) and CSF ids (PR.AA-05)
+    r"|\b(?:govern|map|measure|manage|gv|mp|ms|mg)\s*-?\s*\d+(?:\.\d+)*(?:-\d+)?"
+    r"|\b[A-Z]{2}\.[A-Z]{2}-\d+",
+    re.I,
+)
 _FAMILY_VERSION = {
     "CSF": re.compile(
         r"(?:\bcsf|cybersecurity framework(?:\s*\(csf\))?)\s*(?:version\s*|v)?(\d\.\d)(?![\d.])", re.I
@@ -193,7 +200,9 @@ def _named_editions(question: str, family: str, only_family: bool) -> tuple[set[
                 missing.add(f"SP 800-63B Rev. {n}")
     elif family in _FAMILY_VERSION:
         versions = [m.group(1) for m in _FAMILY_VERSION[family].finditer(q)]
-        if not versions and only_family:
+        # A bare "1.1" is read as a version only for the CSF; in AI RMF questions
+        # numbers like 1.1 are subcategories.
+        if not versions and only_family and family == "CSF":
             versions = [m.group(1) for m in _BARE_VERSION.finditer(q)]
         for v in versions:
             hit = [e for e in eds if e.edition == v]

@@ -28,8 +28,16 @@ _STOP = set(
 )
 
 
+_COMPOUND = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)+")
+
+
 def tokenize(text: str) -> list[str]:
-    return [t for t in _TOKEN.findall(text.lower()) if t not in _STOP]
+    """Words, plus identifiers kept whole (MS-2.3-004, PR.AA-05, 800-63B-4), so an
+    exact identifier in a question matches the one passage that contains it."""
+    low = text.lower()
+    words = [t for t in _TOKEN.findall(low) if t not in _STOP]
+    compounds = [m.group(0).strip(".-") for m in _COMPOUND.finditer(low) if re.search(r"\d", m.group(0))]
+    return words + compounds
 
 
 class BM25:
@@ -107,13 +115,26 @@ class Retriever:
         np.save(EMBED_PATH, arr)
         return arr
 
+    def _pinned(self, question: str, idx: np.ndarray) -> list[int]:
+        """Chunks that contain an exact identifier from the question (MS-2.3-004,
+        PR.AA-05, GV-1.2-001). Identifiers that appear in many chunks are ignored."""
+        ids = [t for t in tokenize(question) if re.search(r"[a-z]", t) and re.search(r"\d", t)
+               and re.search(r"[.-]", t) and not t.startswith("800-")]
+        out: list[int] = []
+        for ident in ids:
+            hits = [int(i) for i in idx if ident in self.chunks[i].text.lower()]
+            if 0 < len(hits) <= 3:
+                out += [h for h in hits if h not in out]
+        return out[:2]
+
     def _rank(self, question: str, idx: np.ndarray, qv: np.ndarray | None) -> list[int]:
         bm = self.bm25.scores(question)[idx]
         lists = [idx[np.argsort(-bm)][:50]]
         if qv is not None:
             lists.append(idx[np.argsort(-(self.emb[idx] @ qv))][:50])
         fused = _rrf(lists)
-        return sorted(fused, key=fused.get, reverse=True)
+        pinned = self._pinned(question, idx)
+        return pinned + [i for i in sorted(fused, key=fused.get, reverse=True) if i not in pinned]
 
     def _expand(self, picked: list[int], n: int) -> list[int]:
         """Append the next chunk in reading order for the top `n` hits, so a

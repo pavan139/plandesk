@@ -34,8 +34,8 @@ from .retrieve import Retriever
 PRICES: dict[str, tuple[float, float]] = {}
 
 # Retrieval settings for the full pipeline (chosen on the dev split only).
-TOP_K = 6
-EXPAND_NEIGHBORS = 0
+TOP_K = 8
+EXPAND_NEIGHBORS = 3
 
 COVERAGE = "; ".join(f"{e.label} ({e.title})" for e in EDITIONS)
 
@@ -45,7 +45,7 @@ Rules:
 - Use only facts stated in the excerpts. Do not use outside knowledge, even if you are sure it is right.
 - Editions matter. Each excerpt is labelled with its publication and year. Answer from the edition the question asks about. If the question names no edition, answer from the newest edition shown and say which edition you used.
 - Keep NIST's normative keywords exact: SHALL / SHALL NOT are requirements, SHOULD / SHOULD NOT are recommendations, MAY is permission. Do not turn a SHOULD into a requirement.
-- If the question contains a false premise, say so and give what the excerpts actually state.
+- If the question contains a false premise that the excerpts contradict (a wrong number, edition, name or attribution), do not abstain: say the premise is wrong and give what the excerpts actually state, with citations.
 - Support every factual claim with a citation: the excerpt id and a verbatim quote (copy 5 to 60 consecutive words exactly as they appear) that contains the fact. When comparing editions, cite each edition.
 - Only state numbers that appear in the excerpts you cite. Do not compute new numbers.
 - If the excerpts answer the question, even partly, answer with what they state, cite it, and say what (if anything) they leave out. Lists may be split across excerpts: combine them.
@@ -118,9 +118,24 @@ def _words_to_digits(text: str) -> str:
     )
 
 
-def numbers_in(text: str) -> set[str]:
-    """Quantities stated in text, ignoring identifiers, section and page refs."""
-    t = _IDENTIFIERS.sub(" ", _words_to_digits(unicodedata.normalize("NFKC", text)))
+_UNIT = (r"(?:characters?|digits?|bits?|bytes?|attempts?|tries|guesses|minutes?|hours?|days?|"
+         r"seconds?|weeks?|months?|years?|times|percent|meters?|iterations?)\b")
+_UNIT_WORDS = re.compile(r"\b(" + "|".join(_NUMBER_WORDS) + r")(?=[\s-]+" + _UNIT + ")", re.I)
+
+
+def numbers_in(text: str, all_words: bool = True) -> set[str]:
+    """Quantities stated in text, ignoring identifiers, section and page refs.
+
+    With all_words=False (used on answers), number words count only before a unit
+    ("eight characters", "ten minutes"): "two cases" or "one excerpt" is prose, not a
+    claim. Digits always count.
+    """
+    t = unicodedata.normalize("NFKC", text)
+    if all_words:
+        t = _words_to_digits(t)
+    else:
+        t = _UNIT_WORDS.sub(lambda m: _NUMBER_WORDS[m.group(1).lower()], t)
+    t = _IDENTIFIERS.sub(" ", t)
     t = _LIST_MARKER.sub(" ", t)
     return {m.group(0).replace(",", "") for m in _QUANTITY.finditer(t)}
 
@@ -131,7 +146,7 @@ def unsupported_numbers(answer: str, evidence: list[str], allowed: set[str] = fr
         have |= numbers_in(text)
         t = _words_to_digits(unicodedata.normalize("NFKC", text))
         have |= {m.group(0).replace(",", "") for m in _QUANTITY.finditer(t)}
-    return sorted(n for n in numbers_in(answer) if n not in have)
+    return sorted(n for n in numbers_in(answer, all_words=False) if n not in have)
 
 
 # --- data types -----------------------------------------------------------------
@@ -163,6 +178,8 @@ class Answer:
     cost_usd: float = 0.0
     guard: str = ""
     repaired: bool = False
+    blocked_answer: str = ""  # what the guards stopped, kept for audit; never shown to users
+    guard_problems: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -183,7 +200,7 @@ def verify_citations(raw: list[dict], by_id: dict[str, Chunk]) -> list[Citation]
     return out
 
 
-def check(data: dict, by_id: dict[str, Chunk]) -> tuple[list[Citation], list[str], list[str]]:
+def check(data: dict, by_id: dict[str, Chunk], question: str = "") -> tuple[list[Citation], list[str], list[str]]:
     """Run both guards on a model response.
 
     Returns (citations, hard problems, notes). Hard problems block the answer:
@@ -205,7 +222,7 @@ def check(data: dict, by_id: dict[str, Chunk]) -> tuple[list[Citation], list[str
         hard.append("- No citation could be verified, so the answer has no checkable support.")
     else:
         evidence = [by_id[c.id].text for c in verified]
-        allowed = {str(e.year) for e in EDITIONS}
+        allowed = {str(e.year) for e in EDITIONS} | numbers_in(question)
         missing = unsupported_numbers(str(data.get("answer", "")), evidence, allowed)
         if missing:
             hard.append(
@@ -256,7 +273,7 @@ def answer(
     client,
     model: str = "gpt-5.4-mini",
     mode: str = "full",
-    k: int = TOP_K,
+    k: int | None = None,
     expand: int | None = None,
 ) -> Answer:
     """mode:
@@ -275,6 +292,7 @@ def answer(
                       latency_s=lat, cost_usd=_cost(model, tin, tout))
 
     edition_aware = mode in ("full", "edition_only")
+    k = TOP_K if k is None else k
     expand = (EXPAND_NEIGHBORS if mode == "full" else 0) if expand is None else expand
     r = retriever.search(question, k=k, edition_aware=edition_aware, expand=expand)
     base = dict(
@@ -304,9 +322,10 @@ def answer(
         {"role": "user", "content": f"Excerpts:\n{context}\n\nQuestion: {question}{note}"},
     ]
     data, raw, tin, tout, lat = _call(client, model, messages)
-    cites, hard, notes = check(data, by_id)
+    cites, hard, notes = check(data, by_id, question)
 
     guard, repaired = "", False
+    blocked, problems = "", []
     if mode == "full" and hard:
         messages += [
             {"role": "assistant", "content": raw},
@@ -314,9 +333,10 @@ def answer(
         ]
         data2, _, tin2, tout2, lat2 = _call(client, model, messages)
         tin, tout, lat = tin + tin2, tout + tout2, lat + lat2
-        cites2, hard2, _ = check(data2, by_id)
+        cites2, hard2, _ = check(data2, by_id, question)
         if hard2:
             guard = "no_verified_citation" if not any(c.verified for c in cites2) else "unsupported_number"
+            blocked, problems = str(data2.get("answer", "")), hard2
             data = {
                 "answer": "I couldn't verify every part of an answer against the publications, "
                           "so I won't answer.",
@@ -335,5 +355,6 @@ def answer(
     return Answer(
         question, str(data.get("answer", "")), bool(data.get("abstain")), cites,
         input_tokens=tin, output_tokens=tout, latency_s=lat,
-        cost_usd=_cost(model, tin, tout), guard=guard, repaired=repaired, **base,
+        cost_usd=_cost(model, tin, tout), guard=guard, repaired=repaired,
+        blocked_answer=blocked, guard_problems=problems, **base,
     )
