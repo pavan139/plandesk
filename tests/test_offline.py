@@ -176,6 +176,14 @@ def test_unsupported_number_is_caught():
     assert unsupported_numbers("They must be at least 15 characters.", evidence) == ["15"]
 
 
+def test_footnote_markers_do_not_break_quotes_or_numbers():
+    chunk = Chunk("f", "csf-1.1", 8, "Executive Order 13636, issued in February 20133, and misled or deceived.6 Next.")
+    cites = verify_citations([{"id": "f", "quote": "Executive Order 13636, issued in February 2013, and misled or deceived."}], {"f": chunk})
+    assert cites[0].verified
+    assert unsupported_numbers("EO 13636 (February 2013).", [chunk.text]) == []
+    assert unsupported_numbers("EO 1363 (February 2013).", [chunk.text]) == ["1363"]
+
+
 def test_check_blocks_wrong_number_even_with_a_verified_quote():
     chunk = Chunk("r3", "63B-r3", 13, "Memorized secrets SHALL be at least 8 characters in length if chosen by the subscriber.")
     data = {"answer": "Rev. 3 requires 15 characters.", "abstain": False,

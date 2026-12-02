@@ -48,7 +48,8 @@ Rules:
 - If the question contains a false premise, say so and give what the excerpts actually state.
 - Support every factual claim with a citation: the excerpt id and a verbatim quote (copy 5 to 60 consecutive words exactly as they appear) that contains the fact. When comparing editions, cite each edition.
 - Only state numbers that appear in the excerpts you cite. Do not compute new numbers.
-- If the excerpts do not contain the answer, set "abstain" to true and say what is missing. Do not guess.
+- If the excerpts answer the question, even partly, answer with what they state, cite it, and say what (if anything) they leave out. Lists may be split across excerpts: combine them.
+- Set "abstain" to true when the excerpts do not address the question, or when the question asks about a document, edition or topic that the excerpts do not cover, even if related material is present. Do not guess.
 - This is not legal or compliance advice; do not tell the user what their organisation must do beyond what the text says.
 
 Return JSON only:
@@ -64,6 +65,16 @@ Revise it. Copy each quote character-for-character from a single excerpt, cite t
 
 _QUOTES = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-",
                          "—": "-", "−": "-", " ": " "})
+
+
+_FOOTNOTE_AFTER_PUNCT = re.compile(r"(?<=[A-Za-z][.,;:\u201d\u2019)\"'])\d{1,2}(?=\s|$)")
+_FOOTNOTE_AFTER_YEAR = re.compile(r"\b((?:19|20)\d{2})\d{1,2}\b")
+
+
+def strip_footnotes(text: str) -> str:
+    """PDF extraction glues footnote markers to the text before them: "deceived.6",
+    "February 20133" (2013 plus footnote 3). Remove only those two patterns."""
+    return _FOOTNOTE_AFTER_YEAR.sub(r"\1", _FOOTNOTE_AFTER_PUNCT.sub("", text))
 
 
 def _norm(s: str) -> str:
@@ -116,7 +127,7 @@ def numbers_in(text: str) -> set[str]:
 
 def unsupported_numbers(answer: str, evidence: list[str], allowed: set[str] = frozenset()) -> list[str]:
     have: set[str] = set(allowed)
-    for text in evidence:
+    for text in evidence + [strip_footnotes(t) for t in evidence]:
         have |= numbers_in(text)
         t = _words_to_digits(unicodedata.normalize("NFKC", text))
         have |= {m.group(0).replace(",", "") for m in _QUANTITY.finditer(t)}
@@ -165,7 +176,9 @@ def verify_citations(raw: list[dict], by_id: dict[str, Chunk]) -> list[Citation]
         cid = str(c.get("id", "")).strip().strip("[]").strip()
         quote = str(c.get("quote", "")).strip().strip("\"'\u201c\u201d\u2018\u2019").strip()
         chunk = by_id.get(cid)
-        ok = bool(chunk and len(quote) >= 12 and _norm(quote) in _norm(chunk.text))
+        ok = bool(chunk and len(quote) >= 12 and (
+            _norm(quote) in _norm(chunk.text) or _norm(quote) in _norm(strip_footnotes(chunk.text))
+        ))
         out.append(Citation(cid, quote, ok, chunk.citation() if chunk else ""))
     return out
 

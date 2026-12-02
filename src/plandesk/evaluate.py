@@ -53,14 +53,14 @@ def contains(text: str, expected: str) -> bool:
     return target in _flat(text)
 
 
-def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
+def wilson(k: int, n: int, z: float = 1.96) -> list[float] | None:
     if n == 0:
         return None
     p = k / n
     d = 1 + z * z / n
     c = (p + z * z / (2 * n)) / d
     h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
-    return round(100 * max(0.0, c - h), 1), round(100 * min(1.0, c + h), 1)
+    return [round(100 * max(0.0, c - h), 1), round(100 * min(1.0, c + h), 1)]
 
 
 def score(item: dict, result: dict, chunk_edition: dict[str, str], chunk_text: dict[str, str]) -> dict:
