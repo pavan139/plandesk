@@ -10,3 +10,4 @@ data/embeddings.npy
 .env.*
 !.env.example
 **/.streamlit/secrets.toml
+data/sentence_embeddings.npy
