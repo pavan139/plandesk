@@ -386,7 +386,7 @@ def test_scoring_rejects_forbidden_values_and_wrong_edition_support():
 # --- release gate on recorded runs --------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", sorted(RESULTS.glob("*.json")), ids=lambda p: p.stem)
+@pytest.mark.parametrize("path", sorted(RESULTS.rglob("*.json")), ids=lambda p: str(p.relative_to(RESULTS)))
 def test_recorded_results_rescore_to_saved_summary(path: Path):
     """The committed results must reproduce their own summary."""
     saved = json.loads(path.read_text())["summary"]
