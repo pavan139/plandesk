@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plandesk.answer import answer, check, numbers_in, unsupported_numbers, verify_citations
+from plandesk.answer import answer, check, numbers_in, snap_quote, unsupported_numbers, verify_citations
 from plandesk.corpus import Chunk, clean_page, load_chunks, running_lines, split_text
 from plandesk.editions import BY_KEY, scope_for
 from plandesk.evaluate import RESULTS, contains, load_questions, rescore, score, split_of, wilson
@@ -161,7 +161,7 @@ def test_comparison_retrieves_both_editions(retriever):
 # --- guards ----------------------------------------------------------------------------
 
 
-def test_verify_citations_rejects_paraphrase_and_unknown_ids():
+def test_verify_citations_rejects_paraphrase_and_reassigns_wrong_ids():
     chunk = Chunk("x", "63B-r4", 20, "Verifiers and CSPs SHALL require passwords ... to be a minimum of 15 characters in length.")
     cites = verify_citations(
         [
@@ -172,7 +172,59 @@ def test_verify_citations_rejects_paraphrase_and_unknown_ids():
         ],
         {"x": chunk},
     )
-    assert [c.verified for c in cites] == [True, False, False, True]
+    assert [c.verified for c in cites] == [True, False, True, True]
+    assert cites[2].id == "x" and cites[2].reassigned_from == "missing"
+
+
+SOURCE = ("Verifiers SHOULD NOT impose other composition rules (e.g., requiring mixtures of "
+          "different character types or prohibiting consecutively repeated characters) for memorized secrets.")
+
+
+def test_near_verbatim_quote_snaps_to_exact_source_text():
+    near = "Verifiers SHOULD NOT impose other composition rules (e.g. requiring mixtures of different character types) for memorized secrets"
+    snapped = snap_quote(near, SOURCE)
+    assert snapped and snapped in SOURCE and snapped.startswith("Verifiers SHOULD NOT")
+
+
+def test_snap_never_changes_a_normative_word_or_a_number():
+    assert snap_quote(SOURCE.replace("SHOULD NOT", "SHALL NOT"), SOURCE) is None
+    src = "Memorized secrets SHALL be at least 8 characters in length if chosen by the subscriber."
+    assert snap_quote(src.replace("8", "15"), src) is None
+    assert snap_quote("SHALL be at least", src) is None  # too short to snap
+
+
+def test_snapped_citation_shows_source_text_not_model_text():
+    chunk = Chunk("r3", "63B-r3", 25, SOURCE)
+    near = "Verifiers SHOULD NOT impose other composition rules (e.g. requiring mixtures of different character types) for memorized secrets"
+    c = verify_citations([{"id": "r3", "quote": near}], {"r3": chunk})[0]
+    assert c.verified and c.snapped and c.quote in chunk.text
+
+
+def test_stitched_quote_verifies_part_by_part_and_shows_the_gap():
+    c = Chunk("s", "63B-r4", 41, "The verifier SHALL limit consecutive failed attempts to no more than 100. "
+              "If more than one authenticator is involved with an excessive number of attempts, for example "
+              "several factors being tried in turn by an attacker over a long period, each is limited separately. "
+              "The limit of 100 attempts is an upper bound.")
+    q = "The verifier SHALL limit consecutive failed attempts to no more than 100. The limit of 100 attempts is an upper bound."
+    cit = verify_citations([{"id": "s", "quote": q}], {"s": c})[0]
+    assert cit.verified and "\u2026" in cit.quote
+    bad = "The verifier SHALL limit consecutive failed attempts to no more than 100. The limit is a lower bound for all."
+    assert not verify_citations([{"id": "s", "quote": bad}], {"s": c})[0].verified
+
+
+def test_quote_may_run_on_across_a_page_break():
+    a = Chunk("a", "63B-r4", 43, "Biometric Accuracy The biometric system SHALL operate with an FMR of one in 10000 or bet")
+    q = "The biometric system SHALL operate with an FMR of one in 10000 or better for all demographic groups"
+    assert not verify_citations([{"id": "a", "quote": q}], {"a": a})[0].verified
+    assert verify_citations([{"id": "a", "quote": q}], {"a": a}, {"a": "ter for all demographic groups. The"})[0].verified
+
+
+def test_dash_variants_and_edition_keys_are_not_quantities():
+    assert numbers_in("NIST SP 800\u201163B\u20114 and CSWP 29, step 5 (63B-r3; csf-2.0)") == set()
+
+
+def test_spaced_thousands_match_plain_numbers():
+    assert unsupported_numbers("an FMR of 1 in 10,000", ["SHALL operate with an FMR of 1 in 10 000 or better"]) == []
 
 
 def test_numbers_in_ignores_identifiers_sections_pages_and_list_markers():

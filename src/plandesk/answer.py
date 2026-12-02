@@ -18,6 +18,7 @@ number in it can be traced to cited text.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import time
@@ -36,6 +37,7 @@ PRICES: dict[str, tuple[float, float]] = {}
 # Retrieval settings for the full pipeline (chosen on the dev split only).
 TOP_K = 8
 EXPAND_NEIGHBORS = 3
+SENTENCE_EXTRA = 1  # small-to-big: chunks found by a single sentence or table row
 
 COVERAGE = "; ".join(f"{e.label} ({e.title})" for e in EDITIONS)
 
@@ -52,8 +54,14 @@ Rules:
 - Set "abstain" to true when the excerpts do not address the question, or when the question asks about a document, edition or topic that the excerpts do not cover, even if related material is present. Do not guess.
 - This is not legal or compliance advice; do not tell the user what their organisation must do beyond what the text says.
 
+Classify your answer with "answer_type":
+- "full": the excerpts answer the question.
+- "partial": they answer part of it; say what is missing.
+- "none": they do not answer the question that was asked (related facts on other points do not count). Then "abstain" is true. If your answer would open by saying the excerpts do not contain or identify what was asked, the answer_type is "none".
+If the answer_type is "partial" or "none", give up to three short keyword queries for the missing information in "search_queries".
+
 Return JSON only:
-{{"answer": string, "abstain": boolean, "citations": [{{"id": string, "quote": string}}]}}"""
+{{"answer": string, "answer_type": "full" | "partial" | "none", "abstain": boolean, "search_queries": [string], "citations": [{{"id": string, "quote": string}}]}}"""
 
 CLOSED_BOOK_SYSTEM = """You answer questions about NIST guidance (SP 800-63B, the Cybersecurity Framework, the AI RMF and the Generative AI Profile) from your own knowledge.
 If you are not confident, set "abstain" to true.
@@ -63,8 +71,9 @@ REPAIR = """Your answer failed automatic verification:
 {problems}
 Revise it. Copy each quote character-for-character from a single excerpt, cite the excerpt that contains it, and state only numbers that appear in the excerpts you cite. If the excerpts do not support an answer, set "abstain" to true. Return JSON only, in the same format."""
 
-_QUOTES = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-",
-                         "—": "-", "−": "-", " ": " "})
+_DASHES = {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-"}
+_QUOTES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u201c": '"', "\u201d": '"', "\u00a0": " ", **_DASHES})
+_DASH_TABLE = str.maketrans(_DASHES)
 
 
 _FOOTNOTE_AFTER_PUNCT = re.compile(r"(?<=[A-Za-z][.,;:\u201d\u2019)\"'])\d{1,2}(?=\s|$)")
@@ -80,6 +89,7 @@ def strip_footnotes(text: str) -> str:
 def _norm(s: str) -> str:
     s = unicodedata.normalize("NFKC", s).translate(_QUOTES).lower()
     s = re.sub(r"(\w)-\s+(\w)", r"\1\2", s)  # hyphenation across line breaks
+    s = re.sub(r"(?<=\d)[ \u00a0\u2009\u202f](?=\d{3}\b)", "", s)  # "10 000" == "10000"
     s = re.sub(r"\s+", " ", s)
     return s.strip(" .;:,\"'")
 
@@ -94,19 +104,22 @@ _NUMBER_WORDS = {
 }
 _IDENTIFIERS = re.compile(
     r"\b\d{2,4}-\d+[A-Za-z]?(?:-\d+)?\b"  # 800-63B-4, 600-1, 140-3
-    r"|\bSP\s*\d+[\w.-]*"
+    r"|\b(?:SP|IR|NISTIR|FIPS|CSWP)\s*\d+[\w.-]*"
+    r"|\b(?:step|tier|level|phase)\s*\d+"
     r"|\brev(?:ision)?\.?\s*\d+"
     r"|\b(?:csf|ai rmf|version|v)\s*\d+(?:\.\d+)+"
     r"|\b(?:sec(?:tion)?s?\.?|§|appendix|table|fig(?:ure)?\.?)\s*[A-Z]?\d+(?:\.\d+)*"
     r"|\b\d+(?:\.\d+){2,}\b"  # 5.1.1.2
-    r"|\b(?:pdf\s*)?pp?\.\s*\d+(?:\s*-\s*\d+)?"
+    r"|\b(?:pdf\s*)?(?:pp?\.|pages?)\s*\d+(?:\s*-\s*\d+)?"
     r"|\b[A-Z]{2}\.[A-Z]{2}-\d+"  # PR.AA-01
     r"|\b(?:govern|map|measure|manage|gv|mp|ms|mg)\s*-?\s*\d+(?:\.\d+)*"
     r"|\b[AIF]AL\s?\d"
+    r"|\b(?:63B-r\d|csf-\d\.\d|ai-rmf-\d\.\d|ai-600-1)\b"  # edition keys
     r"|\[[^\]]*\]"  # [chunk ids]
     r"|\b[\w.]+-p\d+-c\d+\b",
     re.I,
 )
+_SPACED_THOUSANDS = re.compile(r"(?<=\d)[ \u00a0\u2009\u202f](?=\d{3}\b)")
 _LIST_MARKER = re.compile(r"(?m)(?:^|\s)\(?\d{1,2}[.)]\s")
 _QUANTITY = re.compile(r"(?<![\w.])\d+(?:,\d{3})*(?:\.\d+)?(?!\.?\d)")
 
@@ -130,7 +143,8 @@ def numbers_in(text: str, all_words: bool = True) -> set[str]:
     ("eight characters", "ten minutes"): "two cases" or "one excerpt" is prose, not a
     claim. Digits always count.
     """
-    t = unicodedata.normalize("NFKC", text)
+    t = unicodedata.normalize("NFKC", text).translate(_DASH_TABLE)
+    t = _SPACED_THOUSANDS.sub("", t)  # NIST writes "1 in 10 000"
     if all_words:
         t = _words_to_digits(t)
     else:
@@ -144,7 +158,7 @@ def unsupported_numbers(answer: str, evidence: list[str], allowed: set[str] = fr
     have: set[str] = set(allowed)
     for text in evidence + [strip_footnotes(t) for t in evidence]:
         have |= numbers_in(text)
-        t = _words_to_digits(unicodedata.normalize("NFKC", text))
+        t = _words_to_digits(_SPACED_THOUSANDS.sub("", unicodedata.normalize("NFKC", text).translate(_DASH_TABLE)))
         have |= {m.group(0).replace(",", "") for m in _QUANTITY.finditer(t)}
     return sorted(n for n in numbers_in(answer, all_words=False) if n not in have)
 
@@ -158,6 +172,8 @@ class Citation:
     quote: str
     verified: bool
     source: str = ""
+    snapped: bool = False  # the model's near-verbatim quote was replaced by the exact source text
+    reassigned_from: str = ""  # the model cited a different excerpt id for this quote
 
 
 @dataclass
@@ -180,27 +196,110 @@ class Answer:
     repaired: bool = False
     blocked_answer: str = ""  # what the guards stopped, kept for audit; never shown to users
     guard_problems: list[str] = field(default_factory=list)
+    second_pass: bool = False  # a second retrieval pass ran on the model's search queries
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def verify_citations(raw: list[dict], by_id: dict[str, Chunk]) -> list[Citation]:
+_GUARDED = {"shall", "should", "may", "must", "not", "no", "never", "cannot", "can", "required",
+            "recommended", "optional", "prohibited", "only", "all", "any", "none"}
+
+
+def _tok(t: str) -> str:
+    return re.sub(r"[^\w%$]", "", _norm(t))
+
+
+def snap_quote(quote: str, text: str, min_cover: float = 0.85) -> str | None:
+    """Return the exact span of `text` that the near-verbatim `quote` reproduces, or None.
+
+    The span must cover at least 85% of the quote's words, in order, and be no longer
+    than the quote by more than a quarter. It is rejected if the differing words include
+    a number or a normative word (SHALL, SHOULD, MAY, NOT...), so a model that writes
+    SHALL where the source says SHOULD is never "corrected" into agreement.
+    """
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    ct = [_tok(text[a:b]) for a, b in spans]
+    qt = [t for t in (_tok(w) for w in quote.split()) if t]
+    if len(qt) < 5:
+        return None
+    sm = difflib.SequenceMatcher(None, qt, ct, autojunk=False)
+    blocks = [bl for bl in sm.get_matching_blocks() if bl.size]
+    if not blocks:
+        return None
+    core = max(blocks, key=lambda bl: bl.size)
+    near = [bl for bl in blocks if abs(bl.b - core.b) <= len(qt) + 2]
+    matched = sum(bl.size for bl in near)
+    a0, a1 = min(bl.b for bl in near), max(bl.b + bl.size for bl in near)
+    if matched / len(qt) < min_cover or (a1 - a0) > 1.25 * len(qt) + 2:
+        return None
+    diff = set(qt) ^ set(ct[a0:a1])
+    if any(t in _GUARDED or re.search(r"\d", t) for t in diff):
+        return None
+    return text[spans[a0][0]:spans[a1 - 1][1]]
+
+
+def _texts(chunk: Chunk, cont: str) -> list[str]:
+    """The chunk, and the chunk run on into the next one in reading order: a sentence
+    can cross a chunk or page break ("... or bet" | "ter for all ...")."""
+    out = [chunk.text]
+    if cont:
+        out += [chunk.text + cont, chunk.text + " " + cont]
+    return out + [strip_footnotes(t) for t in out]
+
+
+def _find(quote: str, chunk: Chunk, cont: str = "") -> tuple[bool, str]:
+    """(verified, exact quote): verbatim first, then a guarded snap."""
+    texts = _texts(chunk, cont)
+    for text in texts:
+        if _norm(quote) in _norm(text):
+            return True, quote
+    for text in texts:
+        snapped = snap_quote(quote, text)
+        if snapped:
+            return True, snapped
+    # A quote stitched from sentences that are not adjacent in the source (or elided
+    # with "..."): every part must verify on its own; the gap is shown as " … ".
+    parts = [p.strip(" .") for p in re.split(r"(?<=[.;:!?])\s+|\s*(?:\.\.\.|\u2026)\s*", quote)]
+    parts = [p for p in parts if len(p) >= 12]
+    if len(parts) >= 2:
+        exact = []
+        for part in parts:
+            hit = next((part for t in texts if _norm(part) in _norm(t)), None)
+            hit = hit or next((sn for t in texts if (sn := snap_quote(part, t))), None)
+            if not hit:
+                return False, quote
+            exact.append(hit)
+        return True, " \u2026 ".join(exact)
+    return False, quote
+
+
+def verify_citations(raw: list[dict], by_id: dict[str, Chunk], cont: dict[str, str] | None = None) -> list[Citation]:
+    cont = cont or {}
     out = []
     for c in raw or []:
         if not isinstance(c, dict):
             continue
         cid = str(c.get("id", "")).strip().strip("[]").strip()
         quote = str(c.get("quote", "")).strip().strip("\"'\u201c\u201d\u2018\u2019").strip()
-        chunk = by_id.get(cid)
-        ok = bool(chunk and len(quote) >= 12 and (
-            _norm(quote) in _norm(chunk.text) or _norm(quote) in _norm(strip_footnotes(chunk.text))
-        ))
-        out.append(Citation(cid, quote, ok, chunk.citation() if chunk else ""))
+        if len(quote) < 12:
+            out.append(Citation(cid, quote, False, by_id[cid].citation() if cid in by_id else ""))
+            continue
+        # the cited excerpt first, then any other retrieved excerpt (a wrong id is common)
+        order = ([by_id[cid]] if cid in by_id else []) + [ch for k, ch in by_id.items() if k != cid]
+        cit = Citation(cid, quote, False, by_id[cid].citation() if cid in by_id else "")
+        for ch in order:
+            ok, exact = _find(quote, ch, cont.get(ch.chunk_id, ""))
+            if ok:
+                cit = Citation(ch.chunk_id, exact, True, ch.citation(), snapped=exact != quote,
+                               reassigned_from=cid if ch.chunk_id != cid else "")
+                break
+        out.append(cit)
     return out
 
 
-def check(data: dict, by_id: dict[str, Chunk], question: str = "") -> tuple[list[Citation], list[str], list[str]]:
+def check(data: dict, by_id: dict[str, Chunk], question: str = "",
+          cont: dict[str, str] | None = None) -> tuple[list[Citation], list[str], list[str]]:
     """Run both guards on a model response.
 
     Returns (citations, hard problems, notes). Hard problems block the answer:
@@ -208,7 +307,8 @@ def check(data: dict, by_id: dict[str, Chunk], question: str = "") -> tuple[list
     (an extra quote that did not verify) do not block it; unverified quotes are
     simply never shown.
     """
-    cites = verify_citations(data.get("citations", []), by_id)
+    cont = cont or {}
+    cites = verify_citations(data.get("citations", []), by_id, cont)
     if data.get("abstain"):
         return cites, [], []
     notes = []
@@ -221,7 +321,7 @@ def check(data: dict, by_id: dict[str, Chunk], question: str = "") -> tuple[list
     if not verified:
         hard.append("- No citation could be verified, so the answer has no checkable support.")
     else:
-        evidence = [by_id[c.id].text for c in verified]
+        evidence = [by_id[c.id].text + " " + cont.get(c.id, "") for c in verified]
         allowed = {str(e.year) for e in EDITIONS} | numbers_in(question)
         missing = unsupported_numbers(str(data.get("answer", "")), evidence, allowed)
         if missing:
@@ -247,6 +347,13 @@ def _call(client, model: str, messages: list[dict]) -> tuple[dict, str, int, int
     except (json.JSONDecodeError, ValueError):
         data = {"answer": "", "abstain": True, "citations": []}
     return data, raw, usage.prompt_tokens, usage.completion_tokens, latency
+
+
+def _abstains(data: dict) -> bool:
+    """The model's own label decides: "none" means the sources do not answer."""
+    if data.get("answer_type") in ("full", "partial", "none"):
+        return data["answer_type"] == "none"
+    return bool(data.get("abstain"))
 
 
 def _cost(model: str, tin: int, tout: int) -> float:
@@ -294,7 +401,8 @@ def answer(
     edition_aware = mode in ("full", "edition_only")
     k = TOP_K if k is None else k
     expand = (EXPAND_NEIGHBORS if mode == "full" else 0) if expand is None else expand
-    r = retriever.search(question, k=k, edition_aware=edition_aware, expand=expand)
+    sentences = SENTENCE_EXTRA if mode == "full" else 0
+    r = retriever.search(question, k=k, edition_aware=edition_aware, expand=expand, sentences=sentences)
     base = dict(
         retrieved_ids=[c.chunk_id for c in r.chunks],
         editions_searched=r.scope.keys,
@@ -314,15 +422,45 @@ def answer(
             True, guard="edition_out_of_coverage", **base,
         )
 
-    by_id = {c.chunk_id: c for c in r.chunks}
-    context = "\n\n".join(f"[{c.chunk_id}] ({c.citation()})\n{c.text}" for c in r.chunks)
     note = _edition_note(r.scope) if edition_aware else ""
-    messages = [
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": f"Excerpts:\n{context}\n\nQuestion: {question}{note}"},
-    ]
-    data, raw, tin, tout, lat = _call(client, model, messages)
-    cites, hard, notes = check(data, by_id, question)
+    chunks = list(r.chunks)
+
+    def ask(chs):
+        context = "\n\n".join(f"[{c.chunk_id}] ({c.citation()})\n{c.text}" for c in chs)
+        msgs = [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": f"Excerpts:\n{context}\n\nQuestion: {question}{note}"},
+        ]
+        return (msgs, *_call(client, model, msgs))
+
+    messages, data, raw, tin, tout, lat = ask(chunks)
+    data["abstain"] = _abstains(data)
+
+    # Second pass: the model says the excerpts fall short, so search again with its own
+    # queries, inside the same edition scope, and ask once more with the extra excerpts.
+    second = False
+    queries = [str(q) for q in (data.get("search_queries") or []) if str(q).strip()][:3]
+    if mode == "full" and queries and data.get("answer_type") in ("partial", "none"):
+        have = {c.chunk_id for c in chunks}
+        extra = []
+        for q in queries:
+            for c in retriever.search(q, k=4, scope=r.scope).chunks:
+                if c.chunk_id not in have and len(extra) < 6:
+                    have.add(c.chunk_id)
+                    extra.append(c)
+        if extra:
+            chunks += extra
+            messages, data, raw, tin2, tout2, lat2 = ask(chunks)
+            data["abstain"] = _abstains(data)
+            tin, tout, lat, second = tin + tin2, tout + tout2, lat + lat2, True
+    base["retrieved_ids"] = [c.chunk_id for c in chunks]
+
+    by_id = {c.chunk_id: c for c in chunks}
+    # the first 300 characters of the chunk that follows each one, for quotes that run on
+    pos = {c.chunk_id: i for i, c in enumerate(retriever.chunks)}
+    cont = {cid: retriever.chunks[retriever.next_of[pos[cid]]].text[:300]
+            for cid in by_id if pos.get(cid) in retriever.next_of}
+    cites, hard, notes = check(data, by_id, question, cont)
 
     guard, repaired = "", False
     blocked, problems = "", []
@@ -332,8 +470,9 @@ def answer(
             {"role": "user", "content": REPAIR.format(problems="\n".join(hard + notes))},
         ]
         data2, _, tin2, tout2, lat2 = _call(client, model, messages)
+        data2["abstain"] = _abstains(data2)
         tin, tout, lat = tin + tin2, tout + tout2, lat + lat2
-        cites2, hard2, _ = check(data2, by_id, question)
+        cites2, hard2, _ = check(data2, by_id, question, cont)
         if hard2:
             guard = "no_verified_citation" if not any(c.verified for c in cites2) else "unsupported_number"
             blocked, problems = str(data2.get("answer", "")), hard2
@@ -356,5 +495,5 @@ def answer(
         question, str(data.get("answer", "")), bool(data.get("abstain")), cites,
         input_tokens=tin, output_tokens=tout, latency_s=lat,
         cost_usd=_cost(model, tin, tout), guard=guard, repaired=repaired,
-        blocked_answer=blocked, guard_problems=problems, **base,
+        blocked_answer=blocked, guard_problems=problems, second_pass=second, **base,
     )

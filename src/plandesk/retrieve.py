@@ -20,6 +20,15 @@ from .editions import EditionScope, scope_for
 
 EMBED_MODEL = "text-embedding-3-small"
 EMBED_PATH = ROOT / "data" / "embeddings.npy"
+SENT_EMBED_PATH = ROOT / "data" / "sentence_embeddings.npy"
+
+# Sentence boundaries, plus the start of each table row in the frameworks' appendices
+# (CSF "ID.RA-09:", AI 600-1 "MS-2.3-004"), which often have no full stop before them.
+_SENT_SPLIT = re.compile(r"(?<=[.;:!?])\s+|\s+(?=[A-Z]{2}\.[A-Z]{2}-\d{1,2}\b)|\s+(?=[A-Z]{2}-\d+\.\d+-\d{3}\b)")
+
+
+def sentences_of(text: str) -> list[str]:
+    return [s for s in (p.strip() for p in _SENT_SPLIT.split(text)) if len(s) >= 25]
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 _STOP = set(
@@ -93,10 +102,22 @@ class Retriever:
             if chunks[i + 1].edition_key == chunks[i].edition_key
         }
         self.bm25 = BM25([f"{c.edition.doc} {c.edition.title} {c.text}" for c in chunks])
+        # Small-to-big: every sentence (and table row) is indexed on its own and points
+        # back to its chunk, so one line in a dense appendix table can still be found.
+        self.sent_text: list[str] = []
+        self.sent_chunk: list[int] = []
+        for i, c in enumerate(chunks):
+            for sent in sentences_of(c.text):
+                self.sent_text.append(sent)
+                self.sent_chunk.append(i)
+        self.sent_chunk_arr = np.array(self.sent_chunk)
+        self.sent_bm25 = BM25(self.sent_text)
         self.client = client
         self.emb = None
+        self.sent_emb = None
         if use_embeddings:
             self.emb = self._load_or_build_embeddings()
+            self.sent_emb = self._load_or_build(SENT_EMBED_PATH, self.sent_text, np.float16)
 
     def _embed(self, texts: list[str]) -> np.ndarray:
         vecs = []
@@ -107,13 +128,36 @@ class Retriever:
         return arr / np.linalg.norm(arr, axis=1, keepdims=True)
 
     def _load_or_build_embeddings(self) -> np.ndarray:
-        if EMBED_PATH.exists():
-            arr = np.load(EMBED_PATH)
-            if len(arr) == len(self.chunks):
-                return arr
-        arr = self._embed([f"{c.edition.label}: {c.text}" for c in self.chunks])
-        np.save(EMBED_PATH, arr)
+        return self._load_or_build(EMBED_PATH, [f"{c.edition.label}: {c.text}" for c in self.chunks])
+
+    def _load_or_build(self, path, texts: list[str], dtype=np.float32) -> np.ndarray:
+        if path.exists():
+            arr = np.load(path)
+            if len(arr) == len(texts):
+                return arr.astype(np.float32)
+        arr = self._embed(texts)
+        np.save(path, arr.astype(dtype))
         return arr
+
+    def _sentence_hits(self, question: str, idx: np.ndarray, qv: np.ndarray | None, n: int) -> list[int]:
+        """Best chunks by their single best-matching sentence or table row (small-to-big)."""
+        allowed = np.zeros(len(self.chunks), dtype=bool)
+        allowed[idx] = True
+        sid = np.nonzero(allowed[self.sent_chunk_arr])[0]
+        if not len(sid):
+            return []
+        lists = [sid[np.argsort(-self.sent_bm25.scores(question)[sid])][:100]]
+        if qv is not None and self.sent_emb is not None:
+            lists.append(sid[np.argsort(-(self.sent_emb[sid] @ qv))][:100])
+        fused = _rrf(lists)
+        out: list[int] = []
+        for j in sorted(fused, key=fused.get, reverse=True):
+            ci = int(self.sent_chunk_arr[j])
+            if ci not in out:
+                out.append(ci)
+            if len(out) >= n:
+                break
+        return out
 
     def _pinned(self, question: str, idx: np.ndarray) -> list[int]:
         """Chunks that contain an exact identifier from the question (MS-2.3-004,
@@ -146,17 +190,34 @@ class Retriever:
                 out.append(j)
         return out
 
-    def search(self, question: str, k: int = 6, edition_aware: bool = True, expand: int = 0) -> Retrieval:
-        r = self._search(question, k, edition_aware)
+    def search(self, question: str, k: int = 6, edition_aware: bool = True, expand: int = 0,
+               scope: EditionScope | None = None, sentences: int = 0) -> Retrieval:
+        """`scope` reuses an edition scope decided earlier (for follow-up queries that do
+        not repeat the edition the original question named). `sentences` adds up to that
+        many chunks found by their best single sentence or table row (small-to-big),
+        up to k + expand + sentences chunks in all."""
+        qv = self._embed([question])[0] if self.emb is not None else None
+        r = self._search(question, k, edition_aware, scope, qv)
+        pos = {c.chunk_id: i for i, c in enumerate(self.chunks)}
+        idx = [pos[c.chunk_id] for c in r.chunks]
         if expand:
-            pos = {c.chunk_id: i for i, c in enumerate(self.chunks)}
-            idx = self._expand([pos[c.chunk_id] for c in r.chunks], expand)
-            r.chunks = [self.chunks[i] for i in idx]
+            idx = self._expand(idx, expand)
+        if sentences:
+            cap = k + expand + sentences
+            allowed = np.array([i for i, c in enumerate(self.chunks)
+                                if r.scope.keys is None or c.edition_key in r.scope.keys])
+            for ci in self._sentence_hits(question, allowed, qv, cap):
+                if len(idx) >= cap:
+                    break
+                if ci not in idx:
+                    idx.append(ci)
+        r.chunks = [self.chunks[i] for i in idx]
         return r
 
-    def _search(self, question: str, k: int, edition_aware: bool) -> Retrieval:
-        scope = scope_for(question) if edition_aware else EditionScope([], None, False, [], [])
-        qv = self._embed([question])[0] if self.emb is not None else None
+    def _search(self, question: str, k: int, edition_aware: bool, scope: EditionScope | None = None,
+                qv: np.ndarray | None = None) -> Retrieval:
+        if scope is None:
+            scope = scope_for(question) if edition_aware else EditionScope([], None, False, [], [])
         all_idx = np.arange(len(self.chunks))
         if scope.keys is None:
             top = self._rank(question, all_idx, qv)[:k]
