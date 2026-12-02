@@ -49,22 +49,22 @@ button{padding:12px 18px;border:0;border-radius:8px;background:var(--accent);col
 .ex{margin-top:12px;font-size:14px;color:var(--muted)}.ex a{color:var(--accent);cursor:pointer}
 </style></head><body><main>
 <h1>PlanDesk</h1>
-<p class="sub">Answers about U.S. retirement-plan rules from IRS Pubs 590-A, 590-B and 560 (2024 and 2025), with verified quotes. It says so when the publications don't cover a question. Not tax advice.</p>
-<form id="f"><input id="q" placeholder="e.g. What is the SEP IRA limit for 2025?" autocomplete="off"><button>Ask</button></form>
-<div class="ex">Try: <a>What is the maximum annual exclusion for QCDs for 2024?</a> · <a>What is the 401(k) limit for 2028?</a> · <a>What is the HSA family limit for 2025?</a></div>
+<p class="sub">Edition-aware answers from NIST SP 800-63B (Rev. 3 and Rev. 4), the Cybersecurity Framework (1.1 and 2.0), the AI RMF 1.0 and the Generative AI Profile (AI 600-1). Every quote is checked against the source, and every number in an answer must appear in cited text. It says so when the documents don't cover a question. Not compliance advice.</p>
+<form id="f"><input id="q" placeholder="e.g. What is the minimum password length in SP 800-63B Rev. 3?" autocomplete="off"><button>Ask</button></form>
+<div class="ex">Try: <a>What is the minimum length for single-factor passwords?</a> · <a>How did password composition rules change between Rev. 3 and Rev. 4?</a> · <a>What does SP 800-63B Rev. 5 say about passkeys?</a></div>
 <div id="out"></div>
 <script>
 const out=document.getElementById('out'),q=document.getElementById('q');
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 document.querySelectorAll('.ex a').forEach(a=>a.onclick=()=>{q.value=a.textContent;go()});
 document.getElementById('f').onsubmit=e=>{e.preventDefault();go()};
-async function go(){if(!q.value.trim())return;out.innerHTML='<div class="card">Searching the publications...</div>';
+async function go(){if(!q.value.trim())return;out.innerHTML='<div class="card">Searching the NIST publications...</div>';
 const r=await fetch('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q.value})});
 if(!r.ok){out.innerHTML='<div class="card bad">The server could not answer (is OPENAI_API_KEY set?).</div>';return}
 const d=await r.json();
 let h=`<div class="card"><div>${d.abstained?'<strong>Not answered.</strong> ':''}${esc(d.answer)}</div>`;
 for(const c of d.citations){h+=`<div class="cite"><span class="${c.verified?'ok':'bad'}">${c.verified?'Verified quote':'Quote not found in source'}</span> · ${esc(c.source||c.id)}<br>"${esc(c.quote)}"</div>`}
-h+=`<div class="meta">${d.model} · ${d.latency_s.toFixed(2)}s · ${d.input_tokens+d.output_tokens} tokens${d.year_filter?` · searched ${d.year_filter} edition`:''}${d.guard?` · guard: ${d.guard}`:''}</div></div>`;
+h+=`<div class="meta">${d.model} · ${d.latency_s.toFixed(2)}s · ${d.input_tokens+d.output_tokens} tokens${d.editions_searched?` · editions: ${esc(d.editions_searched.join(', '))}`:''}${d.repaired?' · repaired once':''}${d.guard?` · guard: ${d.guard}`:''}</div></div>`;
 out.innerHTML=h}
 </script></main></body></html>"""
 

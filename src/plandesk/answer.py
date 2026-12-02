@@ -1,8 +1,19 @@
-"""Answer generation with citations, a grounding check and abstention.
+"""Answer generation with citations, grounding guards and abstention.
 
-The model must return JSON with quoted evidence. Every quote is checked
-against the cited chunk; an answer with no verifiable quote is converted to
-an abstention instead of being shown to the user.
+The model must return JSON with quoted evidence. Before an answer is shown,
+two guards run:
+
+1. Quote guard: every quote is checked verbatim (after whitespace, ligature and
+   punctuation normalisation) against the chunk it cites. At least one quote
+   must verify.
+2. Number guard: every quantity the answer states must appear in a chunk the
+   answer cites with a verified quote. A model that writes "15 characters"
+   while citing a sentence that says "8 characters" is caught here.
+
+If either guard fails, the model gets one repair turn with the exact problems
+listed. If it still fails, the answer becomes an abstention. By construction,
+then, no answer reaches the user unless its quotes are verbatim and every
+number in it can be traced to cited text.
 """
 
 from __future__ import annotations
@@ -10,9 +21,11 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 
 from .corpus import Chunk
+from .editions import EDITIONS, EditionScope
 from .retrieve import Retriever
 
 # USD per 1M tokens (input, output). Left empty on purpose: fill in current
@@ -20,27 +33,97 @@ from .retrieve import Retriever
 # counts, which do not go stale.
 PRICES: dict[str, tuple[float, float]] = {}
 
-SYSTEM = """You answer questions about U.S. retirement-plan rules using ONLY the numbered IRS publication excerpts provided.
+# Retrieval settings for the full pipeline (chosen on the dev split only).
+TOP_K = 6
+EXPAND_NEIGHBORS = 0
+
+COVERAGE = "; ".join(f"{e.label} ({e.title})" for e in EDITIONS)
+
+SYSTEM = f"""You answer questions about NIST guidance using ONLY the numbered excerpts provided. The index covers: {COVERAGE}.
 
 Rules:
-- Use only facts stated in the excerpts. Do not use outside knowledge.
-- Pay attention to tax years. If the question names a year, use the amount stated for that year.
-- Support every factual claim with a citation: the excerpt id and a short verbatim quote (copy the exact words, 5 to 40 words) that contains the fact.
-- If the excerpts do not contain the answer, set "abstain" to true and explain what is missing. Do not guess.
-- Never give personalized investment, legal or tax advice.
+- Use only facts stated in the excerpts. Do not use outside knowledge, even if you are sure it is right.
+- Editions matter. Each excerpt is labelled with its publication and year. Answer from the edition the question asks about. If the question names no edition, answer from the newest edition shown and say which edition you used.
+- Keep NIST's normative keywords exact: SHALL / SHALL NOT are requirements, SHOULD / SHOULD NOT are recommendations, MAY is permission. Do not turn a SHOULD into a requirement.
+- If the question contains a false premise, say so and give what the excerpts actually state.
+- Support every factual claim with a citation: the excerpt id and a verbatim quote (copy 5 to 60 consecutive words exactly as they appear) that contains the fact. When comparing editions, cite each edition.
+- Only state numbers that appear in the excerpts you cite. Do not compute new numbers.
+- If the excerpts do not contain the answer, set "abstain" to true and say what is missing. Do not guess.
+- This is not legal or compliance advice; do not tell the user what their organisation must do beyond what the text says.
 
 Return JSON only:
-{"answer": string, "abstain": boolean, "citations": [{"id": string, "quote": string}]}"""
+{{"answer": string, "abstain": boolean, "citations": [{{"id": string, "quote": string}}]}}"""
 
-CLOSED_BOOK_SYSTEM = """You answer questions about U.S. retirement-plan rules from your own knowledge.
-If you are not confident, set "abstain" to true. Never give personalized advice.
+CLOSED_BOOK_SYSTEM = """You answer questions about NIST guidance (SP 800-63B, the Cybersecurity Framework, the AI RMF and the Generative AI Profile) from your own knowledge.
+If you are not confident, set "abstain" to true.
 Return JSON only: {"answer": string, "abstain": boolean, "citations": []}"""
+
+REPAIR = """Your answer failed automatic verification:
+{problems}
+Revise it. Copy each quote character-for-character from a single excerpt, cite the excerpt that contains it, and state only numbers that appear in the excerpts you cite. If the excerpts do not support an answer, set "abstain" to true. Return JSON only, in the same format."""
+
+_QUOTES = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-",
+                         "—": "-", "−": "-", " ": " "})
 
 
 def _norm(s: str) -> str:
-    s = s.lower().replace("’", "'").replace("“", '"').replace("”", '"')
-    s = re.sub(r"-\s+", "", s)
-    return re.sub(r"\s+", " ", s).strip()
+    s = unicodedata.normalize("NFKC", s).translate(_QUOTES).lower()
+    s = re.sub(r"(\w)-\s+(\w)", r"\1\2", s)  # hyphenation across line breaks
+    s = re.sub(r"\s+", " ", s)
+    return s.strip(" .;:,\"'")
+
+
+# --- number guard -----------------------------------------------------------
+
+_NUMBER_WORDS = {
+    w: str(i) for i, w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+        "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split()
+    )
+}
+_IDENTIFIERS = re.compile(
+    r"\b\d{2,4}-\d+[A-Za-z]?(?:-\d+)?\b"  # 800-63B-4, 600-1, 140-3
+    r"|\bSP\s*\d+[\w.-]*"
+    r"|\brev(?:ision)?\.?\s*\d+"
+    r"|\b(?:csf|ai rmf|version|v)\s*\d+(?:\.\d+)+"
+    r"|\b(?:sec(?:tion)?s?\.?|§|appendix|table|fig(?:ure)?\.?)\s*[A-Z]?\d+(?:\.\d+)*"
+    r"|\b\d+(?:\.\d+){2,}\b"  # 5.1.1.2
+    r"|\b(?:pdf\s*)?pp?\.\s*\d+(?:\s*-\s*\d+)?"
+    r"|\b[A-Z]{2}\.[A-Z]{2}-\d+"  # PR.AA-01
+    r"|\b(?:govern|map|measure|manage|gv|mp|ms|mg)\s*-?\s*\d+(?:\.\d+)*"
+    r"|\b[AIF]AL\s?\d"
+    r"|\[[^\]]*\]"  # [chunk ids]
+    r"|\b[\w.]+-p\d+-c\d+\b",
+    re.I,
+)
+_LIST_MARKER = re.compile(r"(?m)(?:^|\s)\(?\d{1,2}[.)]\s")
+_QUANTITY = re.compile(r"(?<![\w.])\d+(?:,\d{3})*(?:\.\d+)?(?!\.?\d)")
+
+
+def _words_to_digits(text: str) -> str:
+    return re.sub(
+        r"\b(" + "|".join(_NUMBER_WORDS) + r")\b",
+        lambda m: _NUMBER_WORDS[m.group(1).lower()], text, flags=re.I,
+    )
+
+
+def numbers_in(text: str) -> set[str]:
+    """Quantities stated in text, ignoring identifiers, section and page refs."""
+    t = _IDENTIFIERS.sub(" ", _words_to_digits(unicodedata.normalize("NFKC", text)))
+    t = _LIST_MARKER.sub(" ", t)
+    return {m.group(0).replace(",", "") for m in _QUANTITY.finditer(t)}
+
+
+def unsupported_numbers(answer: str, evidence: list[str], allowed: set[str] = frozenset()) -> list[str]:
+    have: set[str] = set(allowed)
+    for text in evidence:
+        have |= numbers_in(text)
+        t = _words_to_digits(unicodedata.normalize("NFKC", text))
+        have |= {m.group(0).replace(",", "") for m in _QUANTITY.finditer(t)}
+    return sorted(n for n in numbers_in(answer) if n not in have)
+
+
+# --- data types -----------------------------------------------------------------
 
 
 @dataclass
@@ -58,7 +141,9 @@ class Answer:
     abstained: bool
     citations: list[Citation] = field(default_factory=list)
     retrieved_ids: list[str] = field(default_factory=list)
-    year_filter: int | None = None
+    editions_searched: list[str] | None = None
+    edition_defaulted: list[str] = field(default_factory=list)
+    comparison: bool = False
     model: str = ""
     mode: str = ""
     input_tokens: int = 0
@@ -66,6 +151,7 @@ class Answer:
     latency_s: float = 0.0
     cost_usd: float = 0.0
     guard: str = ""
+    repaired: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -74,33 +160,81 @@ class Answer:
 def verify_citations(raw: list[dict], by_id: dict[str, Chunk]) -> list[Citation]:
     out = []
     for c in raw or []:
+        if not isinstance(c, dict):
+            continue
         cid = str(c.get("id", "")).strip().strip("[]").strip()
-        quote = str(c.get("quote", "")).strip()
+        quote = str(c.get("quote", "")).strip().strip("\"'\u201c\u201d\u2018\u2019").strip()
         chunk = by_id.get(cid)
-        ok = bool(chunk and quote and len(quote) >= 12 and _norm(quote) in _norm(chunk.text))
+        ok = bool(chunk and len(quote) >= 12 and _norm(quote) in _norm(chunk.text))
         out.append(Citation(cid, quote, ok, chunk.citation() if chunk else ""))
     return out
 
 
-def _call(client, model: str, system: str, user: str) -> tuple[dict, int, int, float]:
+def check(data: dict, by_id: dict[str, Chunk]) -> tuple[list[Citation], list[str], list[str]]:
+    """Run both guards on a model response.
+
+    Returns (citations, hard problems, notes). Hard problems block the answer:
+    no verified quote, or a number with no support in the cited evidence. Notes
+    (an extra quote that did not verify) do not block it; unverified quotes are
+    simply never shown.
+    """
+    cites = verify_citations(data.get("citations", []), by_id)
+    if data.get("abstain"):
+        return cites, [], []
+    notes = []
+    for c in cites:
+        if not c.verified:
+            where = "an excerpt id that was not provided" if c.id not in by_id else f"excerpt {c.id}"
+            notes.append(f'- The quote "{c.quote[:160]}" was not found verbatim in {where}.')
+    hard = []
+    verified = [c for c in cites if c.verified]
+    if not verified:
+        hard.append("- No citation could be verified, so the answer has no checkable support.")
+    else:
+        evidence = [by_id[c.id].text for c in verified]
+        allowed = {str(e.year) for e in EDITIONS}
+        missing = unsupported_numbers(str(data.get("answer", "")), evidence, allowed)
+        if missing:
+            hard.append(
+                "- These numbers in your answer do not appear in any excerpt you cited with a "
+                f"verified quote: {', '.join(missing)}."
+            )
+    return cites, hard, notes
+
+
+def _call(client, model: str, messages: list[dict]) -> tuple[dict, str, int, int, float]:
     t0 = time.perf_counter()
     resp = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        response_format={"type": "json_object"},
+        model=model, messages=messages, response_format={"type": "json_object"}
     )
     latency = time.perf_counter() - t0
     usage = resp.usage
+    raw = resp.choices[0].message.content or "{}"
     try:
-        data = json.loads(resp.choices[0].message.content or "{}")
-    except json.JSONDecodeError:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError
+    except (json.JSONDecodeError, ValueError):
         data = {"answer": "", "abstain": True, "citations": []}
-    return data, usage.prompt_tokens, usage.completion_tokens, latency
+    return data, raw, usage.prompt_tokens, usage.completion_tokens, latency
 
 
 def _cost(model: str, tin: int, tout: int) -> float:
     pin, pout = PRICES.get(model, (0.0, 0.0))
     return (tin * pin + tout * pout) / 1_000_000
+
+
+def _edition_note(scope: EditionScope) -> str:
+    notes = []
+    for fam in scope.defaulted:
+        latest = max((e for e in EDITIONS if e.family == fam), key=lambda e: e.rank)
+        notes.append(
+            f"The question does not name an edition of {fam}; answer from {latest.label} "
+            "and say so."
+        )
+    if scope.comparison:
+        notes.append("The question compares editions: state what each edition says and cite both.")
+    return ("\n\nNote: " + " ".join(notes)) if notes else ""
 
 
 def answer(
@@ -109,45 +243,84 @@ def answer(
     client,
     model: str = "gpt-5.4-mini",
     mode: str = "full",
-    k: int = 6,
+    k: int = TOP_K,
+    expand: int | None = None,
 ) -> Answer:
-    """mode: 'closed_book' (no retrieval), 'naive_rag' (no year filter, no
-    grounding guard) or 'full' (year-aware retrieval + grounding guard)."""
+    """mode:
+    - 'closed_book': no retrieval
+    - 'naive_rag': retrieval with no edition filter and no guards
+    - 'edition_only': edition-aware retrieval, no guards
+    - 'full': edition-aware retrieval + quote and number guards + one repair turn
+    """
     if mode == "closed_book":
-        data, tin, tout, lat = _call(client, model, CLOSED_BOOK_SYSTEM, question)
-        return Answer(
-            question, str(data.get("answer", "")), bool(data.get("abstain")), [], [], None,
-            model, mode, tin, tout, lat, _cost(model, tin, tout),
+        data, _, tin, tout, lat = _call(
+            client, model,
+            [{"role": "system", "content": CLOSED_BOOK_SYSTEM}, {"role": "user", "content": question}],
         )
+        return Answer(question, str(data.get("answer", "")), bool(data.get("abstain")),
+                      model=model, mode=mode, input_tokens=tin, output_tokens=tout,
+                      latency_s=lat, cost_usd=_cost(model, tin, tout))
 
-    year_aware = mode == "full"
-    r = retriever.search(question, k=k, year_aware=year_aware)
+    edition_aware = mode in ("full", "edition_only")
+    expand = (EXPAND_NEIGHBORS if mode == "full" else 0) if expand is None else expand
+    r = retriever.search(question, k=k, edition_aware=edition_aware, expand=expand)
+    base = dict(
+        retrieved_ids=[c.chunk_id for c in r.chunks],
+        editions_searched=r.scope.keys,
+        edition_defaulted=r.scope.defaulted,
+        comparison=r.scope.comparison,
+        model=model,
+        mode=mode,
+    )
 
-    if year_aware and r.out_of_coverage_years:
-        years = ", ".join(map(str, r.out_of_coverage_years))
+    if edition_aware and r.out_of_coverage:
+        missing = ", ".join(r.out_of_coverage)
+        covered = ", ".join(e.label for e in EDITIONS)
         return Answer(
             question,
-            f"The indexed publications cover tax years 2024 and 2025 (with some 2023 and 2026 "
-            f"amounts). They don't state rules for {years}, so I can't answer that.",
-            True, [], [c.chunk_id for c in r.chunks], r.year_filter, model, mode,
-            guard="year_out_of_coverage",
+            f"The index covers {covered}. It does not include {missing}, so I can't answer "
+            "from it.",
+            True, guard="edition_out_of_coverage", **base,
         )
 
     by_id = {c.chunk_id: c for c in r.chunks}
     context = "\n\n".join(f"[{c.chunk_id}] ({c.citation()})\n{c.text}" for c in r.chunks)
-    user = f"Excerpts:\n{context}\n\nQuestion: {question}"
-    data, tin, tout, lat = _call(client, model, SYSTEM, user)
+    note = _edition_note(r.scope) if edition_aware else ""
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": f"Excerpts:\n{context}\n\nQuestion: {question}{note}"},
+    ]
+    data, raw, tin, tout, lat = _call(client, model, messages)
+    cites, hard, notes = check(data, by_id)
 
-    cites = verify_citations(data.get("citations", []), by_id)
-    abstained = bool(data.get("abstain"))
-    text = str(data.get("answer", ""))
-    guard = ""
-    if mode == "full" and not abstained and not any(c.verified for c in cites):
-        guard = "no_verified_citation"
-        abstained = True
-        text = "I couldn't verify a supporting quote in the publications, so I won't answer."
+    guard, repaired = "", False
+    if mode == "full" and hard:
+        messages += [
+            {"role": "assistant", "content": raw},
+            {"role": "user", "content": REPAIR.format(problems="\n".join(hard + notes))},
+        ]
+        data2, _, tin2, tout2, lat2 = _call(client, model, messages)
+        tin, tout, lat = tin + tin2, tout + tout2, lat + lat2
+        cites2, hard2, _ = check(data2, by_id)
+        if hard2:
+            guard = "no_verified_citation" if not any(c.verified for c in cites2) else "unsupported_number"
+            data = {
+                "answer": "I couldn't verify every part of an answer against the publications, "
+                          "so I won't answer.",
+                "abstain": True,
+                "citations": data2.get("citations", []),
+            }
+            cites = cites2
+        else:
+            data, cites, repaired = data2, cites2, True
+            guard = "repaired"
+
+    if mode == "full" and not data.get("abstain"):
+        # Show only evidence that verified; unverified quotes never reach the user.
+        cites = [c for c in cites if c.verified]
 
     return Answer(
-        question, text, abstained, cites, [c.chunk_id for c in r.chunks], r.year_filter,
-        model, mode, tin, tout, lat, _cost(model, tin, tout), guard,
+        question, str(data.get("answer", "")), bool(data.get("abstain")), cites,
+        input_tokens=tin, output_tokens=tout, latency_s=lat,
+        cost_usd=_cost(model, tin, tout), guard=guard, repaired=repaired, **base,
     )

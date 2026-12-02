@@ -1,10 +1,9 @@
-"""Hybrid retrieval (BM25 + embeddings) with a tax-year filter.
+"""Hybrid retrieval (BM25 + embeddings) with an edition filter.
 
-The year filter is the "temporal" part: IRS limits change every year and the
-2024 and 2025 publications often contain the same sentence with different
-numbers ("The maximum annual exclusion for QCDs is $105,000" vs "$108,000").
-A retriever that ignores the year can cite the right sentence from the wrong
-publication.
+The edition filter is the "temporal" part: NIST revises guidance in place, so
+SP 800-63B Rev. 3 and Rev. 4 (or CSF 1.1 and 2.0) often contain near-identical
+sentences with different numbers or normative keywords. A retriever that
+ignores the edition can cite the right sentence from the wrong revision.
 """
 
 from __future__ import annotations
@@ -12,21 +11,17 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from .corpus import ROOT, Chunk
+from .editions import EditionScope, scope_for
 
 EMBED_MODEL = "text-embedding-3-small"
 EMBED_PATH = ROOT / "data" / "embeddings.npy"
-CORPUS_YEARS = (2024, 2025)
-# Each publication also states next-year amounts, so the corpus can answer
-# questions up to one year past its newest edition.
-ANSWERABLE_YEARS = range(2023, 2027)
 
-_TOKEN = re.compile(r"[a-z0-9]+(?:\(k\))?")
+_TOKEN = re.compile(r"[a-z0-9]+")
 _STOP = set(
     "a an and are as at be by can do does for from how i if in is it my of on or the "
     "to was what when which who will with you your this that there".split()
@@ -63,21 +58,33 @@ class BM25:
         return out
 
 
-def years_in(question: str) -> list[int]:
-    return sorted({int(y) for y in re.findall(r"\b(20\d\d)\b", question)})
-
-
 @dataclass
 class Retrieval:
     chunks: list[Chunk]
-    year_filter: int | None
-    out_of_coverage_years: list[int]
+    scope: EditionScope = field(default_factory=lambda: EditionScope([], None, False, [], []))
+
+    @property
+    def out_of_coverage(self) -> list[str]:
+        return self.scope.out_of_coverage
+
+
+def _rrf(ranked_lists: list[np.ndarray], k: int = 60) -> dict[int, float]:
+    fused: dict[int, float] = {}
+    for ranked in ranked_lists:
+        for rank, i in enumerate(ranked):
+            fused[int(i)] = fused.get(int(i), 0.0) + 1.0 / (k + rank)
+    return fused
 
 
 class Retriever:
     def __init__(self, chunks: list[Chunk], use_embeddings: bool = True, client=None):
         self.chunks = chunks
-        self.bm25 = BM25([f"{c.publication} {c.text}" for c in chunks])
+        # Reading order: the chunk that follows each chunk in the same document.
+        self.next_of = {
+            i: i + 1 for i in range(len(chunks) - 1)
+            if chunks[i + 1].edition_key == chunks[i].edition_key
+        }
+        self.bm25 = BM25([f"{c.edition.doc} {c.edition.title} {c.text}" for c in chunks])
         self.client = client
         self.emb = None
         if use_embeddings:
@@ -96,41 +103,67 @@ class Retriever:
             arr = np.load(EMBED_PATH)
             if len(arr) == len(self.chunks):
                 return arr
-        arr = self._embed([c.text for c in self.chunks])
+        arr = self._embed([f"{c.edition.label}: {c.text}" for c in self.chunks])
         np.save(EMBED_PATH, arr)
         return arr
 
-    def search(self, question: str, k: int = 6, year_aware: bool = True) -> Retrieval:
-        years = years_in(question)
-        # Past years are often conditions ("if I reached 72 after 2022"), so
-        # only years beyond what the corpus states count as out of coverage.
-        outside = [y for y in years if y > max(ANSWERABLE_YEARS)]
-        in_range = [y for y in years if y in ANSWERABLE_YEARS]
-        year_filter = None
-        if year_aware and in_range:
-            # Prefer the edition for the asked year; a question about 2026
-            # is best served by the newest edition, which states 2026 amounts.
-            target = max(in_range)
-            year_filter = min(max(target, CORPUS_YEARS[0]), CORPUS_YEARS[-1])
-
-        idx = np.arange(len(self.chunks))
-        if year_filter is not None:
-            idx = np.array([i for i, c in enumerate(self.chunks) if c.tax_year == year_filter])
-
+    def _rank(self, question: str, idx: np.ndarray, qv: np.ndarray | None) -> list[int]:
         bm = self.bm25.scores(question)[idx]
-        ranked_lists = [idx[np.argsort(-bm)][:50]]
-        if self.emb is not None:
-            qv = self._embed([question])[0]
-            dense = self.emb[idx] @ qv
-            ranked_lists.append(idx[np.argsort(-dense)][:50])
+        lists = [idx[np.argsort(-bm)][:50]]
+        if qv is not None:
+            lists.append(idx[np.argsort(-(self.emb[idx] @ qv))][:50])
+        fused = _rrf(lists)
+        return sorted(fused, key=fused.get, reverse=True)
 
-        # Reciprocal rank fusion
-        fused: dict[int, float] = {}
-        for ranked in ranked_lists:
-            for rank, i in enumerate(ranked):
-                fused[int(i)] = fused.get(int(i), 0.0) + 1.0 / (60 + rank)
-        top = sorted(fused, key=fused.get, reverse=True)[:k]
-        return Retrieval([self.chunks[i] for i in top], year_filter, outside)
+    def _expand(self, picked: list[int], n: int) -> list[int]:
+        """Append the next chunk in reading order for the top `n` hits, so a
+        list or rule that runs past a chunk boundary arrives whole."""
+        out = list(picked)
+        for i in picked[:n]:
+            j = self.next_of.get(i)
+            if j is not None and j not in out:
+                out.append(j)
+        return out
+
+    def search(self, question: str, k: int = 6, edition_aware: bool = True, expand: int = 0) -> Retrieval:
+        r = self._search(question, k, edition_aware)
+        if expand:
+            pos = {c.chunk_id: i for i, c in enumerate(self.chunks)}
+            idx = self._expand([pos[c.chunk_id] for c in r.chunks], expand)
+            r.chunks = [self.chunks[i] for i in idx]
+        return r
+
+    def _search(self, question: str, k: int, edition_aware: bool) -> Retrieval:
+        scope = scope_for(question) if edition_aware else EditionScope([], None, False, [], [])
+        qv = self._embed([question])[0] if self.emb is not None else None
+        all_idx = np.arange(len(self.chunks))
+        if scope.keys is None:
+            top = self._rank(question, all_idx, qv)[:k]
+            return Retrieval([self.chunks[i] for i in top], scope)
+
+        allowed = set(scope.keys)
+        idx = np.array([i for i, c in enumerate(self.chunks) if c.edition_key in allowed])
+        if not scope.comparison:
+            top = self._rank(question, idx, qv)[:k]
+            return Retrieval([self.chunks[i] for i in top], scope)
+
+        # Comparison: give every compared edition an equal share of the slots,
+        # so the newer edition cannot crowd the older one out (or vice versa).
+        compared = sorted(
+            {self.chunks[i].edition_key for i in idx
+             if self.chunks[i].family in scope.families}
+        )
+        per = max(1, k // max(1, len(compared)))
+        picked: list[int] = []
+        for key in compared:
+            sub = np.array([i for i in idx if self.chunks[i].edition_key == key])
+            picked += self._rank(question, sub, qv)[:per]
+        for i in self._rank(question, idx, qv):
+            if len(picked) >= k:
+                break
+            if i not in picked:
+                picked.append(i)
+        return Retrieval([self.chunks[i] for i in picked[:k]], scope)
 
 
 def default_retriever(use_embeddings: bool = True) -> Retriever:
@@ -144,4 +177,4 @@ def default_retriever(use_embeddings: bool = True) -> Retriever:
     return Retriever(load_chunks(), use_embeddings=use_embeddings, client=client)
 
 
-__all__ = ["BM25", "Retriever", "Retrieval", "default_retriever", "years_in", "Path"]
+__all__ = ["BM25", "Retriever", "Retrieval", "default_retriever", "tokenize"]

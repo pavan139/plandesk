@@ -8,6 +8,8 @@ import sys
 
 from .corpus import CHUNKS_PATH
 
+MODES = ["full", "edition_only", "naive_rag", "closed_book"]
+
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="plandesk")
@@ -18,11 +20,13 @@ def main(argv: list[str] | None = None) -> int:
     ask = sub.add_parser("ask", help="answer one question")
     ask.add_argument("question")
     ask.add_argument("--model", default="gpt-5.4-mini")
-    ask.add_argument("--mode", default="full", choices=["full", "naive_rag", "closed_book"])
+    ask.add_argument("--mode", default="full", choices=MODES)
 
     ev = sub.add_parser("eval", help="run the eval set against the API")
     ev.add_argument("--model", default="gpt-5.4-mini")
-    ev.add_argument("--mode", default="full", choices=["full", "naive_rag", "closed_book"])
+    ev.add_argument("--mode", default="full", choices=MODES)
+    ev.add_argument("--split", choices=["dev", "test"], default=None)
+    ev.add_argument("--workers", type=int, default=8)
 
     rs = sub.add_parser("rescore", help="re-score saved results offline")
     rs.add_argument("paths", nargs="+")
@@ -55,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "eval":
         from .evaluate import run
 
-        print(json.dumps(run(args.model, args.mode), indent=2))
+        print(json.dumps(run(args.model, args.mode, workers=args.workers, only_split=args.split), indent=2))
     elif args.cmd == "rescore":
         from pathlib import Path
 

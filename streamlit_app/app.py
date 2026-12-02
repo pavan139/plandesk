@@ -7,11 +7,20 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_URL = "https://github.com/pavan139/plandesk"
-METHODS = {"full": "PlanDesk", "closed_book": "Closed book", "naive_rag": "Naive RAG"}
+METHODS = {"full": "PlanDesk", "closed_book": "Closed book", "naive_rag": "Naive RAG",
+           "edition_only": "Edition filter, no guards"}
 DEFAULT_RUN = "full__gpt-5.4-mini"
-BASELINE_RUN = "closed_book__gpt-5.4-mini"
-EXAMPLES = ("ira-limit-2025-50plus", "abstain-hsa", "first-home")
-PUBLICATIONS = {"590-A": "p590a", "590-B": "p590b", "560": "p560"}
+BASELINE_RUN = "naive_rag__gpt-5.4-mini"
+EXAMPLE_CATEGORIES = ("edition_trap", "comparison", "abstain_out_of_edition", "false_premise")
+NIST = "https://nvlpubs.nist.gov/nistpubs/"
+EDITIONS = {
+    "63B-r3": ("NIST SP 800-63B (2017)", NIST + "SpecialPublications/NIST.SP.800-63b.pdf"),
+    "63B-r4": ("NIST SP 800-63B-4 (2025)", NIST + "SpecialPublications/NIST.SP.800-63B-4.pdf"),
+    "csf-1.1": ("NIST Cybersecurity Framework 1.1 (2018)", NIST + "CSWP/NIST.CSWP.04162018.pdf"),
+    "csf-2.0": ("NIST CSF 2.0 (2024)", NIST + "CSWP/NIST.CSWP.29.pdf"),
+    "ai-rmf-1.0": ("NIST AI RMF 1.0 (2023)", NIST + "ai/NIST.AI.100-1.pdf"),
+    "ai-600-1": ("NIST AI 600-1 (2024)", NIST + "ai/NIST.AI.600-1.pdf"),
+}
 
 
 @st.cache_data(show_spinner=False)
@@ -37,11 +46,9 @@ def load_evidence() -> tuple[dict, dict, dict]:
 
 
 def source_link(chunk: dict) -> str:
-    publication = chunk["publication"]
-    year = chunk["tax_year"]
+    label, url = EDITIONS[chunk["edition_key"]]
     page = chunk["page"]
-    url = f"https://www.irs.gov/pub/irs-prior/{PUBLICATIONS[publication]}--{year}.pdf#page={page}"
-    return f"[Pub. {publication} ({year}), PDF p. {page}]({url})"
+    return f"[{label}, PDF p. {page}]({url}#page={page})"
 
 
 def render_response(run_name: str, score: dict, result: dict, chunks: dict) -> None:
@@ -71,8 +78,10 @@ def render_response(run_name: str, score: dict, result: dict, chunks: dict) -> N
             st.text(citation["source"])
 
     with st.expander("Retrieval and guard details"):
-        year = result["year_filter"]
-        st.caption(f"Year filter · {year if year is not None else 'None'}")
+        eds = result.get("editions_searched")
+        st.caption(f"Editions searched · {', '.join(eds) if eds else 'all'}")
+        if result.get("repaired"):
+            st.caption("Guard · repaired once")
         st.caption(f"Latency · {result['latency_s']:.2f} s")
         if result["guard"]:
             st.text(result["guard"])
@@ -90,8 +99,8 @@ def render_response(run_name: str, score: dict, result: dict, chunks: dict) -> N
 def main() -> None:
     st.set_page_config(page_title="PlanDesk evaluation explorer", layout="wide")
     st.title("PlanDesk evaluation explorer")
-    st.write("Compare recorded answers, refusals, and IRS evidence across retrieval configurations.")
-    st.caption("Historical benchmark transcripts using 2024 and 2025 IRS editions. This app replays saved runs.")
+    st.write("Compare recorded answers, refusals and NIST evidence across retrieval configurations.")
+    st.caption("Replays saved runs over SP 800-63B Rev. 3/Rev. 4, CSF 1.1/2.0, AI RMF 1.0 and AI 600-1. No API key needed.")
 
     questions, chunks, runs = load_evidence()
     ordered_runs = [DEFAULT_RUN, BASELINE_RUN] + [key for key in runs if key not in {DEFAULT_RUN, BASELINE_RUN}]
@@ -117,7 +126,9 @@ def main() -> None:
         return f"{method} · {summary['model']}"
 
     st.header("Compare a question")
-    case_ids = list(EXAMPLES) + [key for key in questions if key not in EXAMPLES]
+    examples = [next(k for k, q in questions.items() if q["category"] == c)
+                for c in EXAMPLE_CATEGORIES if any(q["category"] == c for q in questions.values())]
+    case_ids = examples + [key for key in questions if key not in examples]
     case_id = st.selectbox("Evaluation question", case_ids, format_func=lambda key: questions[key]["question"])
     question = questions[case_id]
     st.caption("Expected outcome · Refuse" if question.get("abstain") else "Expected outcome · Answer from the corpus")
@@ -134,9 +145,10 @@ def main() -> None:
         summary = runs[key]["summary"]
         comparison.append({
             "Recorded run": run_label(key),
-            "Correct on answerable": f"{summary['answer_accuracy_pct']:.1f}%",
-            "Quote support": "—" if summary["mode"] == "closed_book" else f"{summary['supported_by_citation_pct']:.1f}%",
-            "Out-of-scope refused": f"{summary['abstention_recall_pct']:.1f}%",
+            "Correct on answerable": f"{summary['answer_accuracy']['pct']:.1f}%",
+            "Quote support": "—" if summary["mode"] == "closed_book" else f"{summary['supported_by_gold_citation']['pct']:.1f}%",
+            "Wrong-edition citations": "—" if summary["mode"] == "closed_book" else str(summary["wrong_edition_citation"]["k"]),
+            "Out-of-scope refused": f"{summary['abstention_recall']['pct']:.1f}%",
             "Median latency": f"{summary['latency_p50_s']:.2f} s",
         })
     st.dataframe(comparison, hide_index=True, width="stretch")

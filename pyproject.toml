@@ -1,7 +1,7 @@
 [project]
 name = "plandesk"
 version = "0.1.0"
-description = "Grounded, year-aware answers on U.S. retirement-plan rules from IRS publications, with verified citations, abstention and evals"
+description = "Edition-aware, cited answers over NIST guidance (SP 800-63B, CSF, AI RMF, AI 600-1) with verified quotes, a number guard, abstention and evals"
 readme = "README.md"
 authors = [
     { name = "Pavan Reddy Mogili" }
