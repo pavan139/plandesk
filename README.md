@@ -10,7 +10,7 @@
 | **Try it** | `uv sync && uv run plandesk ask "What is the SEP IRA limit for 2025?"` (needs `OPENAI_API_KEY`) |
 <!-- /at-a-glance -->
 
-Ask a question about U.S. retirement-plan rules. PlanDesk searches IRS Publications 590-A, 590-B and 560 (2024 and 2025 editions), answers with a real LLM, and shows the exact sentence each answer came from. If the publications don't say, it refuses.
+Ask a question about U.S. retirement-plan rules. PlanDesk searches IRS Publications 590-A, 590-B and 560 (2024 and 2025 editions), answers with an LLM, and shows the exact sentence each answer came from. If the publications don't say, it refuses.
 
 ![PlanDesk answering a question about the 2024 QCD limit with a verified quote from Pub. 590-B](docs/demo.png)
 
@@ -48,19 +48,19 @@ Full per-category table and every miss: [`evals/REPORT.md`](evals/REPORT.md).
 
 Check these numbers without an API key: `uv sync && uv run python scripts/report.py` rebuilds `evals/REPORT.md` from the committed runs in `evals/results/`, and `uv run pytest` re-scores them against the release gate.
 
-**What the numbers say, including the unflattering parts**
+**What the numbers show**
 
-- **Retrieval is the big win.** But not for raw accuracy. Closed book scored 94.3% because the model already knows most 2024 and 2025 limits. The difference is trust: closed book answered 3 of the 7 questions the publications don't cover (HSA, FSA, California tax) with no source to check, and its 2 misses were confident and wrong, such as telling a 55-year-old that the 2025 IRA limit is $7,000 when Pub. 590-A says $8,000. With retrieval, every answer comes with a quote you can open, and out-of-scope questions are refused.
-- **The smaller model refuses too often.** gpt-5.4-nano with the same pipeline got 88.6%: all 4 misses were refusals, two of them from the guard rejecting quotes that weren't verbatim. It never gave a wrong number, which is the failure mode the guard is designed to trade for.
-- **The year filter did not change accuracy on this set.** Naive RAG, with both editions in context, scored the same as the full pipeline. The model reads "for 2024" vs "for 2025" correctly once the passage is in front of it. The filter's measurable effect is narrower: naive RAG cited a 2024-edition page for a 2025 question once; the full pipeline never did. A harder test would need questions where the year is implied rather than stated.
-- **"Supported" is stricter than "correct".** For the age-50 total deferral question the model correctly added $23,500 + $7,500 = $31,000, but no single cited sentence states $31,000, so it counts as correct but not supported. That is the right call for an audit trail: arithmetic the user can't trace to a sentence should be flagged.
-- **One refusal was a model error.** On the first-home question the model had the right quote ($10,000) and still refused.
-- **Small set, written by me.** 42 questions is enough to catch regressions, not to claim general accuracy. The questions were written while building the system, so this is not a held-out benchmark.
+- Retrieval made the biggest difference, in trust rather than raw accuracy. Closed book scored 94.3% because the model already knows most 2024 and 2025 limits. But closed book answered 3 of the 7 questions the publications don't cover (HSA, FSA, California tax) with no source to check, and its 2 misses were confident and wrong, such as telling a 55-year-old that the 2025 IRA limit is $7,000 when Pub. 590-A says $8,000. With retrieval, every answer comes with a quote you can open, and out-of-scope questions are refused.
+- The smaller model refuses too often. With the same pipeline, gpt-5.4-nano got 88.6%: all 4 misses were refusals, two of them from the guard rejecting quotes that weren't verbatim. It never gave a wrong number. The guard is designed to fail this way, with a refusal in place of a wrong answer.
+- The year filter did not change accuracy on this set. Naive RAG, with both editions in context, scored the same as the full pipeline. The model reads "for 2024" vs "for 2025" correctly once the passage is in front of it. The filter's measurable effect is narrower: naive RAG cited a 2024-edition page for a 2025 question once; the full pipeline never did. A harder test would need questions where the year is implied rather than stated.
+- "Supported" is stricter than "correct". For the age-50 total deferral question the model correctly added $23,500 + $7,500 = $31,000, but no single cited sentence states $31,000, so it counts as correct but not supported. In an audit trail, arithmetic the user can't trace to a sentence should be flagged.
+- One refusal was a model error. On the first-home question the model had the right quote ($10,000) and still refused.
+- The set is small and I wrote it. 42 questions is enough to catch regressions but not to claim general accuracy. The questions were written while building the system, so this is not a held-out benchmark.
 
 **Bugs the eval caught during development**
 
 - The model sometimes wrapped citation IDs in brackets (`[560-2025-p10-c2]`). Verification treated them as unknown, the guard turned correct answers into refusals, and the first run scored 82.9%. Normalizing the IDs fixed it, and a test now covers it.
-- One expected answer was wrong: I had expected "12 months" for the IRA rollover frequency, but the publication says "1-year period". The label was corrected to accept the source's wording.
+- One expected answer was wrong: I had expected "12 months" for the IRA rollover frequency, but the publication says "1-year period". I corrected the label to accept the source's wording.
 
 ## Run it
 
